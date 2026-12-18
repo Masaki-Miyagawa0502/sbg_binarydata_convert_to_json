@@ -57,6 +57,56 @@ std::string esc(const std::string& s){
 }
 using V=std::map<std::string,double>;
 
+enum class TimestampBasis
+{
+    DeviceUptime,
+    UnixTime
+};
+
+struct Record
+{
+    std::string kind;
+    V values;
+    int message_id;
+    int message_class;
+    bool decoded;
+    size_t payload_length;
+    TimestampBasis timestamp_basis = TimestampBasis::DeviceUptime;
+};
+
+// Extend the protocol's uint32 microsecond clock across rollover.
+struct DeviceClock
+{
+    bool initialized = false;
+    std::uint32_t previous = 0;
+    std::uint64_t wraps = 0;
+
+    std::uint64_t unwrap(std::uint32_t raw)
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            previous = raw;
+            return raw;
+        }
+
+        if (raw < previous && previous - raw > 0x80000000u)
+        {
+            ++wraps;
+            previous = raw;
+            return (wraps << 32) | raw;
+        }
+
+        // A delayed pre-rollover frame can arrive after the first post-rollover frame.
+        if (raw > previous && raw - previous > 0x80000000u && wraps > 0)
+            return ((wraps - 1) << 32) | raw;
+
+        if (raw >= previous)
+            previous = raw;
+        return (wraps << 32) | raw;
+    }
+};
+
 std::optional<std::int64_t> utc_unix_time_us(const V& values)
 {
     const char* required[] = {"year", "month", "day", "hour", "minute", "second", "nanosecond"};
@@ -181,6 +231,47 @@ void output_value(std::ostream&o,const std::string&k,double x){
     else
         o<<std::setprecision(17)<<x;
 }
+
+void apply_unix_offset(Record& record, long double offset_us)
+{
+    auto timestamp = record.values.find("device_timestamp_us");
+    if (timestamp != record.values.end())
+    {
+        timestamp->second = static_cast<double>(timestamp->second + offset_us);
+        record.timestamp_basis = TimestampBasis::UnixTime;
+    }
+}
+
+void write_record(std::ostream& output, const Record& record, bool& first)
+{
+    if (!first)
+        output << ",\n";
+    first = false;
+
+    output << "    {\"kind\":\"" << record.kind << "\",\"values\":{";
+    bool field_first = true;
+    for (const auto& field : record.values)
+    {
+        if (!field_first)
+            output << ',';
+        field_first = false;
+        output_value(output, field.first, field.second);
+    }
+    if (!field_first)
+        output << ',';
+    if (record.values.count("device_timestamp_us"))
+    {
+        const char* basis = record.timestamp_basis == TimestampBasis::UnixTime
+            ? "unix_time_us" : "device_uptime_us";
+        output << "\"device_timestamp_basis\":\"" << basis << "\",";
+    }
+    output << "\"message_id\":" << record.message_id
+           << ",\"message_class\":" << record.message_class
+           << ",\"decoded\":" << (record.decoded ? "true" : "false");
+    if (!record.decoded)
+        output << ",\"payload_length_bytes\":" << record.payload_length;
+    output << "}}";
+}
 }
 
 int main(int argc,char**argv){
@@ -252,6 +343,8 @@ int main(int argc,char**argv){
         std::map<std::string,size_t> counts; size_t crc_errors=0,length_errors=0,discarded=0,unknown=0,records=0; size_t i=0; bool first=true;
         o<<"{\n  \"schema_version\": 2,\n  \"device_name\": \""<<esc(name)<<"\",\n  \"device_type\": \"sbg\",\n  \"source_file\": \""<<esc(input)<<"\",\n  \"source_bytes\": "<<b.size()<<",\n  \"host_rx_timestamp_available\": false,\n  \"records\": [\n";
         std::optional<long double> unix_time_offset_us;
+        std::vector<Record> pending_records;
+        DeviceClock device_clock;
 
         while(i+9<=b.size())
         {
@@ -277,21 +370,26 @@ int main(int argc,char**argv){
                 k="unknown_sbg_message"; v.clear(); decoded=false;
             }
 
+            // Convert each decoded uint32 timestamp to a continuous device uptime.
+            if(decoded)
+            {
+                auto timestamp = v.find("device_timestamp_us");
+                if(timestamp != v.end())
+                {
+                    const auto raw = static_cast<std::uint32_t>(timestamp->second);
+                    timestamp->second = static_cast<double>(device_clock.unwrap(raw));
+                }
+            }
+
             // ID 2 provides a UTC calendar time paired with its device uptime.
             // Use that pair to map subsequent device timestamps to Unix time.
             if(id==2 && decoded)
             {
                 const auto utc_us = utc_unix_time_us(v);
                 const auto device_us = v.find("device_timestamp_us");
-                if(utc_us && device_us != v.end())
+                // Only UTC_STATUS_INITIALIZED (2) has fully resolved UTC, including leap seconds.
+                if(utc_us && device_us != v.end() && v.at("utc_status") == 2)
                     unix_time_offset_us = static_cast<long double>(*utc_us) - device_us->second;
-            }
-
-            if(decoded && unix_time_offset_us)
-            {
-                auto timestamp = v.find("device_timestamp_us");
-                if(timestamp != v.end())
-                    timestamp->second = static_cast<double>(timestamp->second + *unix_time_offset_us);
             }
 
             if(id==2&&decoded)
@@ -313,26 +411,30 @@ int main(int argc,char**argv){
             if(!decoded)
                 unknown++;
 
-            if(!first)
-                o<<",\n";
-            first=false; o<<"    {\"kind\":\""<<k<<"\",\"values\":{";
-            bool field_first=true;
-
-            for(auto&x:v)
+            Record record{k, std::move(v), id, cls, decoded, n};
+            if(id==2 && decoded && unix_time_offset_us)
             {
-                if(!field_first)
-                    o<<',';
-                field_first=false; output_value(o,x.first,x.second);
+                for(auto& pending : pending_records)
+                {
+                    apply_unix_offset(pending, *unix_time_offset_us);
+                    write_record(o, pending, first);
+                }
+                pending_records.clear();
             }
 
-            if(!field_first)
-                o<<',';
-            o<<"\"message_id\":"<<id<<",\"message_class\":"<<cls<<",\"decoded\":"<<(decoded?"true":"false");
+            if(unix_time_offset_us)
+            {
+                apply_unix_offset(record, *unix_time_offset_us);
+                write_record(o, record, first);
+            }
+            else
+                pending_records.push_back(std::move(record));
 
-            if(!decoded)
-                o<<",\"payload_length_bytes\":"<<n;
-            o<<"}}"; records++; counts[k]++; i=end+3;
+            records++; counts[k]++; i=end+3;
         }
+        // No valid ID 2 was found: timestamps have no UTC anchor, so keep uptime values.
+        for(const auto& pending : pending_records)
+            write_record(o, pending, first);
         o<<"\n  ],\n  \"summary\": {\"records\":"<<records<<",\"counts_by_kind\":{"; bool f=true;
 
         for(auto&x:counts)
@@ -341,6 +443,6 @@ int main(int argc,char**argv){
                 o<<',';
             f=false; o<<"\""<<x.first<<"\":"<<x.second;
         }
-        o<<"},\"crc_errors\":"<<crc_errors<<",\"length_errors\":"<<length_errors<<",\"discarded_bytes\":"<<discarded<<",\"unknown_commands\":0,\"trailing_bytes\":"<<(b.size()-i)<<"}\n}\n"; std::cout<<out<<": "<<records<<" records\n";
+        o<<"},\"crc_errors\":"<<crc_errors<<",\"length_errors\":"<<length_errors<<",\"discarded_bytes\":"<<discarded<<",\"unknown_commands\":0,\"trailing_bytes\":"<<(b.size()-i)<<",\"device_timestamp_wraps\":"<<device_clock.wraps<<"}\n}\n"; std::cout<<out<<": "<<records<<" records\n";
     }
 }
